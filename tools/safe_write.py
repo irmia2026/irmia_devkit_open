@@ -24,7 +24,7 @@ from datetime import datetime
 from pathlib import Path
 
 from .syntax_check import check as syntax_check
-from ._file_utils import read_file_with_encoding, human_size, SAFE_EDIT_MAX_SIZE, atomic_write_text, _first_existing_parent, backup_name_stem, prune_backups
+from ._file_utils import read_file_with_encoding, human_size, SAFE_EDIT_MAX_SIZE, atomic_write_text, _first_existing_parent, backup_name_stem, prune_backups, _check_path_sandbox
 from .safe_edit import _backup_dir
 from .file_remove import _FORBIDDEN_PREFIXES
 
@@ -44,22 +44,21 @@ def _preview(content: str, n: int = _PREVIEW_LINES) -> dict:
 
 
 def _check_forbidden(p: Path, raw: str) -> dict | None:
-    """复用 file_remove 的路径沙箱：拒绝 .. 穿越和系统目录写入。"""
-    # 在 Path 解析之前检查原始字符串，防止 Path.normalize() 消除 ..
-    if ".." in raw.replace("\\", "/").split("/"):
-        return {"ok": False, "error": "路径包含 .. 穿越，已被拒绝"}
+    """复用统一路径沙箱：拒绝 .. 穿越和系统目录写入。
 
-    path_str = str(p).replace("\\", "/")
-    for forbidden in _FORBIDDEN_PREFIXES:
-        forbidden_norm = forbidden.replace("\\", "/")
-        if path_str.lower().startswith(forbidden_norm.lower() + "/") or path_str.lower() == forbidden_norm.lower():
-            return {
-                "ok": False,
-                "error": f"禁止写入系统目录: {p}",
-                "proposal": "路径位于受保护的系统目录中，写入操作已被拦截。",
-                "evidence": {"path": str(p), "blocked_by": forbidden},
-            }
-    return None
+    配置了自定义工作区（custom_workspace）且路径位于其内时放行，
+    用于工作区本身位于系统目录等危险区域的场景。.. 穿越
+    检查不受放行影响，始终最先生效。
+    """
+    return _check_path_sandbox(
+        p,
+        raw_path=raw,
+        resolved_path=p,
+        allow_custom_workspace=True,
+        forbidden_prefixes=_FORBIDDEN_PREFIXES,
+        error_prefix="禁止写入系统目录",
+        proposal="路径位于受保护的系统目录中，写入操作已被拦截。",
+    )
 
 
 def _run_syntax_check(p: Path) -> dict | None:

@@ -22,7 +22,7 @@ let selectedGroupId = "";
 let currentConfig = null;
 let groupRequestId = 0;
 let globalAdminIds = [];
-let pathOptions = { es_path: "", gh_path: "", backup_dir: "" };
+let pathOptions = { es_path: "", gh_path: "", backup_dir: "", custom_workspace: "" };
 let searchTerm = "";
 let activeGroupFilter = "";
 let chartMode = "live";
@@ -498,6 +498,10 @@ function renderPathOptionsPanel() {
           <span>GitHub CLI</span>
           <input class="input-field path-input" data-path-key="gh_path" value="${pathValue("gh_path")}" placeholder="留空自动检测 gh.exe">
         </label>
+        <label class="field wide">
+          <span>自定义工作区</span>
+          <input class="input-field path-input" data-path-key="custom_workspace" value="${pathValue("custom_workspace")}" placeholder="留空不启用；工作区位于系统保护目录内时填写">
+        </label>
       </div>
     </section>
     <section class="dashboard-card backup-path-card" aria-label="备份目录">
@@ -524,11 +528,11 @@ async function savePathOptions() {
       return;
     }
     playUiSound("error");
-    showToast("外部路径保存失败");
+    showToast(data.error || "外部路径保存失败");
   } catch (e) {
     console.error("savePathOptions", e);
     playUiSound("error");
-    showToast("外部路径保存请求失败");
+    showToast(e?.message || "外部路径保存请求失败");
   }
 }
 
