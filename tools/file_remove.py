@@ -8,7 +8,7 @@ import subprocess
 from pathlib import Path
 
 from ._helpers import proposal_reply
-from ._file_utils import human_size, _forbidden_hit
+from ._file_utils import human_size, _check_path_sandbox
 
 _FORBIDDEN_PREFIXES = [
     "C:/Windows/System32", "C:/Windows/SysWOW64",
@@ -29,19 +29,21 @@ def remove(path: str, confirm: bool = False, max_items: int = 50) -> dict:
     """
     p = Path(path).resolve()
 
-    raw = str(Path(path))
-    if any(part == ".." for part in raw.replace("\\", "/").split("/")):
-        return {"ok": False, "error": "路径包含 .. 穿越，已被拒绝"}
+    err = _check_path_sandbox(
+        path,
+        raw_path=Path(path),
+        resolved_path=p,
+        allow_custom_workspace=False,
+        forbidden_prefixes=_FORBIDDEN_PREFIXES,
+        error_prefix="禁止操作系统目录",
+        proposal="路径位于受保护的系统目录中，删除操作已被拦截。",
+        use_raw_in_error=True,
+    )
+    if err:
+        return err
 
     if not p.exists():
         return {"ok": False, "error": f"路径不存在: {path}"}
-
-    path_str = str(p).replace("\\", "/")
-    for forbidden in _FORBIDDEN_PREFIXES:
-        if _forbidden_hit(path_str, forbidden):
-            return {"ok": False, "error": f"禁止操作系统目录: {path}",
-                    "proposal": "路径位于受保护的系统目录中，删除操作已被拦截。",
-                    "evidence": {"path": path, "blocked_by": forbidden}}
 
     if p.is_file():
         try:
@@ -110,17 +112,14 @@ def remove(path: str, confirm: bool = False, max_items: int = 50) -> dict:
 
 def _check_path(path: str) -> dict | None:
     """统一路径安全校验，供 remove / move 共用。"""
-    raw = str(Path(path))
-    if any(part == ".." for part in raw.replace("\\", "/").split("/")):
-        return {"ok": False, "error": "路径包含 .. 穿越，已被拒绝"}
-    p = Path(path).resolve()
-    path_str = str(p).replace("\\", "/")
-    for forbidden in _FORBIDDEN_PREFIXES:
-        if _forbidden_hit(path_str, forbidden):
-            return {"ok": False, "error": f"禁止操作系统目录: {p}",
-                    "proposal": "路径位于受保护的系统目录中，操作已被拦截。",
-                    "evidence": {"path": str(p), "blocked_by": forbidden}}
-    return None
+    return _check_path_sandbox(
+        path,
+        raw_path=Path(path),
+        allow_custom_workspace=False,
+        forbidden_prefixes=_FORBIDDEN_PREFIXES,
+        error_prefix="禁止操作系统目录",
+        proposal="路径位于受保护的系统目录中，操作已被拦截。",
+    )
 
 
 def _find_fast_copy() -> str | None:

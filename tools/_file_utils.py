@@ -3,11 +3,16 @@ _file_utils — 文件读取共享代码。
 提供 UTF-8 → GBK fallback 读取，供 safe_edit / file_patch / file_diff 内部使用。
 """
 
+from collections.abc import Sequence
 import difflib
 import hashlib
+import logging
 import os
 import re
 from pathlib import Path
+from typing import Any
+
+logger = logging.getLogger(__name__)
 
 
 SAFE_EDIT_MAX_SIZE = 20 * 1024 * 1024
@@ -224,58 +229,206 @@ def is_binary_file(path: str | Path, sample_size: int = 8192) -> tuple[bool, str
     return False, "unknown"
 
 
+def _normalize_prefix(prefix: str) -> str:
+    norm = str(prefix).replace("\\", "/")
+    if len(norm) > 1:
+        norm = norm.rstrip("/")
+    return norm
+
+
 def _forbidden_hit(path_str: str, forbidden: str) -> bool:
     """判断已规范化的绝对路径（统一正斜杠）是否位于黑名单条目内。
 
     黑名单条目可能带反斜杠（Windows 风格），先归一化再按
-    "前缀 + /" 匹配，大小写不敏感 —— 供 _check_path_safety /
-    safe_write._check_forbidden / file_remove 共用同一份判定，
-    避免多处实现口径漂移（如 file_remove 漏归一化会导致
-    Windows 风格条目静默漏拦）。
+    "前缀 + /" 匹配，大小写不敏感 —— 供 _check_path_sandbox /
+    safe_write / file_remove 共用同一份判定，避免多处实现口径漂移。
     """
-    forbidden_norm = forbidden.replace("\\", "/")
+    forbidden_norm = _normalize_prefix(forbidden)
     low = path_str.lower()
     forbidden_low = forbidden_norm.lower()
+    if not forbidden_low:
+        return False
+    if forbidden_low == "/":
+        return low.startswith("/")
     return low.startswith(forbidden_low + "/") or low == forbidden_low
 
 
-def _custom_workspace_root() -> str | None:
-    """读取配置的 custom_workspace（自定义工作区目录）。
+def validate_custom_workspace(
+    raw_ws: Any,
+    *,
+    forbidden_prefixes: Sequence[str] | None = None,
+) -> tuple[str | None, str | None]:
+    """校验并规范化 custom_workspace 配置值。
 
-    返回规范化后的绝对路径字符串（统一正斜杠）；未配置、为空、
-    或指向文件系统根（"/"、"C:/" 等 —— 放行整盘等于关闭全部保护）
-    时返回 None。支持 ~ 展开；相对路径按进程当前目录解析，
-    建议配置绝对路径。
+    安全要求：
+    - 仅接受 str（或 None/空串表示未启用），拒绝 int/bool 等非字符串被 str() 强转启用；
+    - 拒绝包含 .. 目录穿越、非绝对路径（支持 ~ 展开）、文件系统根（/、C:/ 等）；
+    - 若目标已存在，必须为目录（拒绝指向普通文件或失效符号链接）；
+    - 必须是受保护前缀（_FORBIDDEN_PREFIXES）的**真子目录**，且不能等于或包含
+      任何受保护前缀（防止填写 /etc、/usr、C:\\Program Files 或 C:\\Windows 等
+      父目录变相放行整棵保护子树）。
+
+    Returns:
+        (normalized_root, error_message)
+        - 未配置（None / 空串）：(None, None)
+        - 合法：(ws_norm, None)
+        - 非法：(None, error_message)（同时记 warning 日志）
     """
+    if raw_ws is None:
+        return None, None
+    if not isinstance(raw_ws, str):
+        logger.warning(
+            "custom_workspace 类型无效（应为字符串，实际为 %s），已忽略",
+            type(raw_ws).__name__,
+        )
+        return None, "custom_workspace 必须是字符串路径"
+
+    ws = raw_ws.strip()
+    if not ws:
+        return None, None
+
+    if ".." in ws.replace("\\", "/").split("/"):
+        logger.warning("custom_workspace 包含 .. 目录穿越，已拒绝: %s", ws)
+        return None, "custom_workspace 不能包含 .. 目录穿越"
+
+    try:
+        expanded = Path(ws).expanduser()
+    except (OSError, RuntimeError, ValueError) as exc:
+        logger.warning("custom_workspace 路径无效（%s），已拒绝: %s", exc, ws)
+        return None, f"custom_workspace 路径无效: {exc}"
+
+    if not expanded.is_absolute():
+        logger.warning("custom_workspace 必须是绝对路径，已拒绝: %s", ws)
+        return None, "custom_workspace 必须是绝对路径（支持 ~ 展开）"
+
+    try:
+        p = expanded.resolve()
+    except (OSError, RuntimeError, ValueError) as exc:
+        logger.warning("custom_workspace 解析失败（%s），已拒绝: %s", exc, ws)
+        return None, f"custom_workspace 解析失败: {exc}"
+
+    if len(p.parts) <= 1:
+        logger.warning("custom_workspace 不能指向文件系统根目录，已拒绝: %s", p)
+        return None, "custom_workspace 不能指向文件系统根目录"
+
+    if p.is_symlink() and not p.exists():
+        logger.warning("custom_workspace 指向失效符号链接，已拒绝: %s", p)
+        return None, "custom_workspace 不能指向失效符号链接"
+
+    if p.exists() and not p.is_dir():
+        logger.warning("custom_workspace 存在但不是目录，已拒绝: %s", p)
+        return None, "custom_workspace 必须指向目录，不能是文件"
+
+    ws_norm = _normalize_prefix(str(p))
+    ws_low = ws_norm.lower()
+
+    if forbidden_prefixes is None:
+        from .file_remove import _FORBIDDEN_PREFIXES
+        prefixes: Sequence[str] = _FORBIDDEN_PREFIXES
+    else:
+        prefixes = forbidden_prefixes
+
+    is_proper_subdir = False
+    for forbidden in prefixes:
+        f_low = _normalize_prefix(str(forbidden)).lower()
+        if not f_low:
+            continue
+        if ws_low == f_low:
+            logger.warning("custom_workspace 不能设为受保护系统目录本身，已拒绝: %s", p)
+            return None, f"custom_workspace 不能设为受保护系统目录本身: {p}"
+        if f_low.startswith(ws_low + "/"):
+            logger.warning(
+                "custom_workspace 不能设为受保护系统目录（%s）的父目录，已拒绝: %s",
+                forbidden,
+                p,
+            )
+            return None, f"custom_workspace 不能设为受保护系统目录的父目录: {p}"
+        if ws_low.startswith(f_low + "/"):
+            is_proper_subdir = True
+
+    if not is_proper_subdir:
+        logger.warning("custom_workspace 不在受保护系统目录真子目录内，已拒绝: %s", p)
+        return None, "custom_workspace 必须是受保护系统目录的真子目录（普通目录本身已允许编辑，无需配置）"
+
+    return ws_norm, None
+
+
+def _custom_workspace_root() -> str | None:
+    """读取并校验配置的 custom_workspace（自定义工作区目录）。"""
     from .config import get_config
 
-    ws = str(get_config().get("custom_workspace", "") or "").strip()
-    if not ws:
-        return None
-    try:
-        p = Path(ws).expanduser().resolve()
-    except (OSError, RuntimeError, ValueError):
-        return None
-    if len(p.parts) <= 1:
-        return None
-    return str(p).replace("\\", "/")
+    ws_norm, _ = validate_custom_workspace(get_config().get("custom_workspace"))
+    return ws_norm
+
+
+def _is_windows_os() -> bool:
+    return os.name == "nt"
 
 
 def custom_workspace_allows(path_str: str) -> bool:
     """判断已规范化的绝对路径（统一正斜杠）是否位于自定义工作区内。
 
-    未配置时恒为 False —— 默认行为与未引入本功能前完全一致。
+    未配置或配置值不合法时恒为 False —— 默认行为与未引入本功能前完全一致。
     边界按 "前缀 + /" 匹配，/x/workspace-evil 不会被 /x/workspace 误放行。
-    比对大小写不敏感是**刻意取舍**（与 _FORBIDDEN_PREFIXES 判定口径一致）：
-    在大小写敏感的文件系统（Linux）上，仅大小写不同的路径也会被放行，
-    与黑名单拦截的既有行为对称，并非疏漏。
+    仅在 Windows（os.name == "nt"）下折叠大小写；POSIX 文件系统区分大小写，
+    严格按原样比较以避免大小写不同路径在 Linux 上 fail-open。
     """
     ws = _custom_workspace_root()
     if not ws:
         return False
-    low = path_str.lower()
-    ws_low = ws.lower()
-    return low == ws_low or low.startswith(ws_low + "/")
+    if _is_windows_os():
+        target = path_str.lower()
+        prefix = ws.lower()
+    else:
+        target = path_str
+        prefix = ws
+    return target == prefix or target.startswith(prefix + "/")
+
+
+def _check_path_sandbox(
+    path: str | Path,
+    *,
+    raw_path: str | Path | None = None,
+    resolved_path: Path | None = None,
+    allow_custom_workspace: bool = False,
+    forbidden_prefixes: Sequence[str] | None = None,
+    error_prefix: str = "禁止访问系统目录",
+    proposal: str = "路径位于受保护的系统目录中，操作已被拦截。",
+    use_raw_in_error: bool = False,
+) -> dict | None:
+    """统一路径沙箱校验：拒绝 .. 穿越和受保护系统目录访问。
+
+    供 _check_path_safety（读取/编辑链）、safe_write._check_forbidden、
+    file_remove 共用同一套校验路径，确保 .. 检查顺序、symlink resolve 语义、
+    前缀归一化与 custom_workspace 放行边界严格一致。
+    """
+    raw = str(path if raw_path is None else raw_path).replace("\\", "/")
+    if ".." in raw.split("/"):
+        return {"ok": False, "error": "路径包含 .. 穿越，已被拒绝"}
+
+    p = resolved_path if resolved_path is not None else Path(path).resolve()
+    path_str = str(p).replace("\\", "/")
+
+    if allow_custom_workspace and custom_workspace_allows(path_str):
+        return None
+
+    if forbidden_prefixes is None:
+        from .file_remove import _FORBIDDEN_PREFIXES
+        prefixes: Sequence[str] = _FORBIDDEN_PREFIXES
+    else:
+        prefixes = forbidden_prefixes
+
+    display_path = path if use_raw_in_error else p
+    evidence_path = str(path) if use_raw_in_error else str(p)
+    for forbidden in prefixes:
+        if _forbidden_hit(path_str, forbidden):
+            return {
+                "ok": False,
+                "error": f"{error_prefix}: {display_path}",
+                "proposal": proposal,
+                "evidence": {"path": evidence_path, "blocked_by": forbidden},
+            }
+    return None
 
 
 def _check_path_safety(path: str | Path, *, read: bool = True) -> dict | None:
@@ -285,26 +438,12 @@ def _check_path_safety(path: str | Path, *, read: bool = True) -> dict | None:
     跳过系统目录拦截 —— 用于工作区本身位于系统目录等危险区域的场景。
     .. 穿越检查不受放行影响，始终最先生效。
     """
-    raw = str(path).replace("\\", "/")
-    if ".." in raw.split("/"):
-        return {"ok": False, "error": "路径包含 .. 穿越，已被拒绝"}
-
-    p = Path(path).resolve()
-    path_str = str(p).replace("\\", "/")
-    from .file_remove import _FORBIDDEN_PREFIXES
-
-    if custom_workspace_allows(path_str):
-        return None
-
-    for forbidden in _FORBIDDEN_PREFIXES:
-        if _forbidden_hit(path_str, forbidden):
-            return {
-                "ok": False,
-                "error": f"禁止访问系统目录: {p}",
-                "proposal": "路径位于受保护的系统目录中，读取操作已被拦截。",
-                "evidence": {"path": str(p), "blocked_by": forbidden},
-            }
-    return None
+    return _check_path_sandbox(
+        path,
+        allow_custom_workspace=True,
+        error_prefix="禁止访问系统目录",
+        proposal="路径位于受保护的系统目录中，读取操作已被拦截。",
+    )
 
 
 def check_path_allowed(path: str | Path) -> dict | None:

@@ -14,9 +14,11 @@ from astrbot.api import logger
 from astrbot.api.star import Context
 
 try:
+    from quart import g as quart_g_obj
     from quart import jsonify as quart_jsonify
     from quart import request as quart_request_obj
 except ImportError:
+    quart_g_obj = None
     quart_jsonify = None
     quart_request_obj = None
 
@@ -62,6 +64,53 @@ class DevkitWebController:
     @staticmethod
     def _request():
         return cast(Any, quart_request_obj)
+
+    @staticmethod
+    def _g():
+        return cast(Any, quart_g_obj)
+
+    def _current_web_username(self) -> str | None:
+        g_obj = self._g()
+        if g_obj is not None:
+            try:
+                raw_user = getattr(g_obj, "username", None)
+                if isinstance(raw_user, str) and raw_user.strip():
+                    return raw_user.strip()
+            except RuntimeError:
+                pass
+        try:
+            from astrbot.api.web import request as plugin_web_request
+            raw_user = getattr(plugin_web_request, "username", None)
+            if isinstance(raw_user, str) and raw_user.strip():
+                return raw_user.strip()
+        except Exception:
+            pass
+        return None
+
+    def _require_dashboard_admin(self):
+        username = self._current_web_username()
+        if not username:
+            logger.warning("devkit_web: 拒绝未认证的 path_options/save 请求")
+            return self._jsonify({"ok": False, "error": "未授权：需要管理员登录后操作"}), 401
+        if username.startswith("apikey:"):
+            logger.warning("devkit_web: 拒绝 API Key 修改 path_options (user=%s)", username)
+            return self._jsonify({"ok": False, "error": "权限不足：API Key 无权修改路径配置"}), 403
+        try:
+            cfg = self.context.get_config()
+        except Exception:
+            cfg = None
+        if isinstance(cfg, dict):
+            dashboard_cfg = cfg.get("dashboard")
+            if isinstance(dashboard_cfg, dict):
+                expected_admin = dashboard_cfg.get("username")
+                if isinstance(expected_admin, str) and expected_admin.strip():
+                    if username != expected_admin.strip():
+                        logger.warning(
+                            "devkit_web: 拒绝非管理员修改 path_options (user=%s)",
+                            username,
+                        )
+                        return self._jsonify({"ok": False, "error": "权限不足：仅管理员可修改外部路径配置"}), 403
+        return None
 
     def _wrap_handler(self, handler: Callable[[], Awaitable]) -> Callable[[], Awaitable]:
         async def wrapped():
@@ -212,12 +261,60 @@ class DevkitWebController:
         return self._jsonify({"ok": True, "paths": {k: str(data.get(k, "") or "") for k in keys}})
 
     async def page_save_path_options(self):
-        payload = await self._request().get_json(force=True, silent=True) or {}
+        auth_err = self._require_dashboard_admin()
+        if auth_err is not None:
+            return auth_err
+
+        raw_payload = await self._request().get_json(force=True, silent=True)
+        if raw_payload is None:
+            payload: dict[str, Any] = {}
+        elif not isinstance(raw_payload, dict):
+            return self._jsonify({"ok": False, "error": "请求体必须是 JSON 对象"}), 400
+        else:
+            payload = raw_payload
+
         keys = ("es_path", "gh_path", "backup_dir", "custom_workspace")
+        cleaned: dict[str, str] = {}
+        for key in keys:
+            raw_val = payload.get(key, "")
+            if raw_val is None:
+                cleaned[key] = ""
+            elif isinstance(raw_val, str):
+                cleaned[key] = raw_val.strip()
+            else:
+                return self._jsonify({"ok": False, "error": f"{key} 必须是字符串"}), 400
+
+        if cleaned["custom_workspace"]:
+            if __package__:
+                from .tools._file_utils import validate_custom_workspace
+            else:
+                from tools._file_utils import validate_custom_workspace
+
+            _, err = validate_custom_workspace(cleaned["custom_workspace"])
+            if err:
+                logger.warning(
+                    "devkit_web: 拒绝非法 custom_workspace (%r): %s",
+                    cleaned["custom_workspace"],
+                    err,
+                )
+                return self._jsonify({"ok": False, "error": err}), 400
+
         data = self._read_main_config()
         for key in keys:
-            data[key] = str(payload.get(key, "") or "").strip()
+            data[key] = cleaned[key]
         self._write_main_config(data)
+        try:
+            if __package__:
+                from .tools.config import get_config
+            else:
+                from tools.config import get_config
+
+            runtime_cfg = get_config()
+            if isinstance(runtime_cfg, dict):
+                for key in keys:
+                    runtime_cfg[key] = data[key]
+        except Exception:
+            pass
         return self._jsonify({"ok": True, "paths": {k: data[k] for k in keys}})
 
     async def page_global_admin_ids(self):

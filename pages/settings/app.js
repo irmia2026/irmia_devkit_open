@@ -528,11 +528,11 @@ async function savePathOptions() {
       return;
     }
     playUiSound("error");
-    showToast("外部路径保存失败");
+    showToast(data.error || "外部路径保存失败");
   } catch (e) {
     console.error("savePathOptions", e);
     playUiSound("error");
-    showToast("外部路径保存请求失败");
+    showToast(e?.message || "外部路径保存请求失败");
   }
 }
 
