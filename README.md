@@ -175,12 +175,6 @@ Python ≥ 3.10
 | `code_status` | 索引健康检查——覆盖范围和状态 |
 | `symbol_rename` | Python 符号重命名（codegraph + token 替换） |
 
-### 🧠 Skill
-
-| 名称 | 触发 |
-|------|------|
-| `dev-workflow` | 编码/改代码/修 bug/重构任务 |
-
 ## 快速上手
 
 改代码的标准流程：
@@ -218,3 +212,4 @@ python -m pytest tests/ -v
 ## 作者
 
 伊尔弥亚 (irmia2026) · https://github.com/irmia2026/irmia_devkit_open
+
