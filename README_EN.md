@@ -168,12 +168,6 @@ Place the plugin folder into AstrBot's `data/plugins/` directory and restart Ast
 | `code_status` | Index health check — coverage and status |
 | `symbol_rename` | Python symbol rename using codegraph + token replacement |
 
-### 🧠 Skill
-
-| Name | Trigger |
-|------|---------|
-| `dev-workflow` | Code tasks: edit / fix / refactor / implement |
-
 ## Architecture
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) for:
@@ -200,3 +194,4 @@ Current local verification: 678 passed and 8 skipped. Coverage includes SSRF, sa
 ## Author
 
 伊尔弥亚 (irmia2026) · https://github.com/irmia2026/irmia_devkit_open
+

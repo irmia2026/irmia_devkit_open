@@ -14,9 +14,6 @@ irmia_devkit_open/
 ├── ARCHITECTURE.md              # This file
 ├── CHANGELOG.md                 # Version history
 ├── .gitattributes               # LF line-ending enforcement
-├── skills/
-│   └── dev-workflow/
-│       └── SKILL.md             # LLM agent workflow instructions
 ├── tests/
 │   ├── conftest.py              # Shared pytest fixtures
 │   ├── test_registry.py         # TOOL_GROUPS ↔ _ALL_TOOLS consistency
@@ -354,3 +351,4 @@ pytest tests/ -v              # Run all tests
 pytest tests/test_safe_edit.py -v    # Run specific module
 pytest tests/ -v --tb=long    # Full tracebacks on failure
 ```
+
